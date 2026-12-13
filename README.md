@@ -7,7 +7,7 @@ MAASH is a Gemini-powered voice copilot prototype for frontline staff. It suppor
 ## Prototype assets
 
 - Final deck: [`docs/MAASH-Prototype.pdf`](docs/MAASH-Prototype.pdf)
-- 120-second recording: [`demo/MAASH-Prototype-Demo-120sec.mp4`](demo/MAASH-Prototype-Demo-120sec.mp4)
+- **MAASH v1.0 (116 seconds):** [`demo/MAASHV1.0_Prototype_Demo_116sec.mp4`](demo/MAASHV1.0_Prototype_Demo_116sec.mp4)
 - Stage demo: <https://stage.epeace.in/maash/>
 
 ## Run locally
