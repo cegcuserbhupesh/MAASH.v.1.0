@@ -1,0 +1,11 @@
+{
+  "name": "MAASH - Multilingual Frontline Voice Copilot",
+  "description": "Multilingual frontline voice copilot supporting English, Tamil, Hindi, Kannada, Malayalam, and Telugu with mock order lookups, policy grounding, and human-approved support ticket escalation.",
+  "requestFramePermissions": [
+    "microphone",
+    "geolocation"
+  ],
+  "capabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

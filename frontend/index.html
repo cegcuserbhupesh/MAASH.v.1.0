@@ -1,0 +1,911 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>MAASH - Multilingual Frontline Voice Copilot</title>
+  <style>
+    body { font-family: Arial, sans-serif; max-width: 980px; margin: 20px auto; padding: 0 16px; background: #f1f5f9; }
+    .card { background: #fff; border: 1px solid #cbd5e1; border-radius: 8px; padding: 14px; margin-bottom: 14px; }
+    button { padding: 8px 12px; border-radius: 6px; border: 1px solid #0f172a; background: #0f172a; color: #fff; cursor: pointer; margin-right: 6px; }
+    pre { background: #0f172a; color: #e2e8f0; padding: 12px; border-radius: 6px; overflow-x: auto; white-space: pre-wrap; }
+    .log-box { max-height: 260px; overflow-y: auto; border: 1px solid #e2e8f0; padding: 10px; background: #f8fafc; }
+  </style>
+
+<style id="maash-escalation-style">
+.maash-escalation-box { border: 1px solid #d97706; background: #fffbeb; color: #1f2937; border-radius: 8px; padding: 12px 14px; margin-top: 10px; font-family: system-ui, sans-serif; }
+.maash-escalation-header { font-weight: 600; color: #92400e; margin-bottom: 6px; }
+.maash-escalation-audio { font-size: 0.9rem; color: #374151; margin-bottom: 8px; }
+.maash-escalation-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.maash-approve-btn { background: #b45309; color: #ffffff; border: none; border-radius: 6px; padding: 6px 12px; font-weight: 600; cursor: pointer; }
+.maash-approve-btn:hover { background: #92400e; }
+.maash-approval-status { font-size: 0.875rem; color: #065f46; font-weight: 500; }
+</style>
+<script>
+const API_BASE_URL = window.location.pathname.startsWith("/maash") ? "/maash" : (window.location.port === "16662" ? "http://127.0.0.1:16661" : "");
+</script>
+<script>
+speechSynthesis.onvoiceschanged = () => {
+  const voices = speechSynthesis.getVoices().map(v => `${v.name} [${v.lang}]`);
+  console.log("Available browser voices:", voices);
+};
+speechSynthesis.getVoices();
+</script>
+</head>
+<body>
+  <h2>MAASH Audio Voice Assistant</h2>
+  <div class="card">
+    <button onclick="requestPermissions()">Allow Mic, Speaker and Location</button>
+    <button id="voice-loop-btn" onclick="startSpeechInput()">Speak Full Audio Input</button>
+    <button onclick="approveDraftTicket()">Approve Support Ticket Draft</button>
+    <a id="download-orders" href="/api/orders/download-csv" target="_blank" rel="noopener">Download mock_orders_export.csv</a>
+    <script>document.getElementById("download-orders").href = API_BASE_URL + "/api/orders/download-csv";</script>
+    <p id="perm-status">Permissions: Not requested yet</p>
+    <p id="audio-status">Audio Output: Ready | Conversation Language: Auto (en-IN)</p>
+    <label>Response / Conversation Language:
+      <select id="conv-lang" onchange="updateConvLang()">
+        <option value="auto">Auto Detect (Default: en-IN)</option>
+        <option value="ta">Tamil (ta-IN)</option>
+        <option value="te">Telugu (te-IN)</option>
+        <option value="hi">Hindi (hi-IN)</option>
+        <option value="kn">Kannada (kn-IN)</option>
+        <option value="ml">Malayalam (ml-IN)</option>
+        <option value="en">English (en-IN)</option>
+      </select>
+    </label>
+    <label>Customer Email: <input id="cust-email" type="text" value="aarav.sharma@example.com" /></label>
+    <label>Role:
+      <select id="user-role">
+        <option value="customer">Customer (Received Only)</option>
+        <option value="staff">Staff (Delivered Only)</option>
+      </select>
+    </label>
+    <label>Model Override:
+      <select id="model-sel">
+        <option value="">Default (gemini-3.5-flash-lite)</option>
+        <option value="gemini-4-live">gemini-4-live</option>
+        <option value="gemini-4-live-translate">gemini-4-live-translate</option>
+      </select>
+    </label>
+    <label style="margin-left:8px;"><input id="continual-mode" type="checkbox" checked onchange="if (!this.checked && continualVoiceActive) { continualVoiceActive = false; stopSpeechRecognition(); updateVoiceButtonUI(); }" /> Auto-Continue Voice Flow</label>
+    <br /><br />
+    <input id="transcript" type="text" style="width:72%;padding:8px;" value="Can you send me the my order status Ord 10001?" onkeydown="if (event.key === 'Enter') { event.preventDefault(); sendTurn(); }" />
+    <button onclick="sendTurn()">Send Turn</button>
+    <audio id="maash-audio-player" preload="auto" style="display:none;"></audio>
+  </div>
+
+  <div class="card">
+    <h3>Live Local Language Transcription Space (User + MAASH Agent Audio Responses)</h3>
+    <div id="transcript-log" class="log-box"></div>
+  </div>
+
+  <div class="card">
+    <h3>Draft Email and Support Ticket Status</h3>
+    <pre id="ticket-box">No negative feedback escalation drafted yet.</pre>
+  </div>
+
+  <div class="card" id="policies-box">Loading policies...</div>
+
+  <script>
+    let latestDraft = null;
+    let latestOrderId = null;
+    let activeSessionLang = null;
+
+    const LANG_TO_BCP47 = {
+      ta: "ta-IN",
+      te: "te-IN",
+      hi: "hi-IN",
+      kn: "kn-IN",
+      ml: "ml-IN",
+      en: "en-IN"
+    };
+
+    if ("speechSynthesis" in window) {
+      window.speechSynthesis.getVoices();
+      window.speechSynthesis.onvoiceschanged = () => window.speechSynthesis.getVoices();
+    }
+
+    function updateConvLang() {
+      const val = document.getElementById("conv-lang").value;
+      activeSessionLang = val === "auto" ? null : val;
+      document.getElementById("audio-status").textContent = "Audio Output: Ready | Conversation Language: " + (activeSessionLang || "Auto (en-IN)");
+    }
+
+    function detectBrowserLocale(text) {
+      if (activeSessionLang && LANG_TO_BCP47[activeSessionLang]) return LANG_TO_BCP47[activeSessionLang];
+      if (/[\u0B80-\u0BFF]/.test(text)) return "ta-IN";
+      if (/[\u0C00-\u0C7F]/.test(text)) return "te-IN";
+      if (/[\u0900-\u097F]/.test(text)) return "hi-IN";
+      if (/[\u0C80-\u0CFF]/.test(text)) return "kn-IN";
+      if (/[\u0D00-\u0D7F]/.test(text)) return "ml-IN";
+      return "en-IN";
+    }
+
+    function appendTranscript(speaker, text, audioMeta) {
+      const box = document.getElementById("transcript-log");
+      const p = document.createElement("p");
+      p.textContent = speaker + ": " + text;
+      if (audioMeta && audioMeta.audioText) {
+        const replayBtn = document.createElement("button");
+        replayBtn.type = "button";
+        replayBtn.textContent = "Replay Audio";
+        replayBtn.style.cssText = "margin-left:8px;padding:2px 8px;font-size:0.78rem;border-radius:4px;background:#334155;color:#fff;border:none;cursor:pointer;";
+        replayBtn.onclick = () => {
+          unlockAudioPlayer();
+          speakText(text, audioMeta.locale || "en-IN", false, audioMeta.audioText);
+        };
+        p.appendChild(replayBtn);
+      }
+      box.appendChild(p);
+      box.scrollTop = box.scrollHeight;
+    }
+
+    const SILENT_WAV_DATA_URI = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+    let maashAudioUnlocked = false;
+    let maashActiveAudioUrl = null;
+    let maashSpeakSeq = 0;
+
+    function getAudioPlayer() {
+      return document.getElementById("maash-audio-player");
+    }
+
+    function unlockAudioPlayer() {
+      const player = getAudioPlayer();
+      if (!player || maashAudioUnlocked) return;
+      try {
+        player.muted = false;
+        player.volume = 1.0;
+        if (!player.src || player.src === SILENT_WAV_DATA_URI) {
+          player.src = SILENT_WAV_DATA_URI;
+        }
+        const p = player.play();
+        if (p && typeof p.then === "function") {
+          p.then(() => {
+            if (player.src === SILENT_WAV_DATA_URI) {
+              player.pause();
+              player.currentTime = 0;
+            }
+            maashAudioUnlocked = true;
+          }).catch(() => {});
+        } else {
+          maashAudioUnlocked = true;
+        }
+      } catch (_e) {}
+    }
+
+    async function requestPermissions() {
+      unlockAudioPlayer();
+      const msgs = [];
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        stream.getTracks().forEach(t => t.stop());
+        msgs.push("Mic: granted");
+      } catch (e) { msgs.push("Mic: denied"); }
+
+      speakText("Audio output enabled", "en-IN", false);
+      msgs.push("Speaker: ready");
+
+      if ("geolocation" in navigator) {
+        navigator.geolocation.getCurrentPosition(
+          pos => {
+            document.getElementById("perm-status").textContent = msgs.concat(["Location: " + pos.coords.latitude.toFixed(4) + ", " + pos.coords.longitude.toFixed(4)]).join(" | ");
+          },
+          () => {
+            document.getElementById("perm-status").textContent = msgs.concat(["Location: denied"]).join(" | ");
+          }
+        );
+      } else {
+        document.getElementById("perm-status").textContent = msgs.join(" | ");
+      }
+    }
+
+    function pickVoice(langCode) {
+      const lang = (langCode || "en-IN").trim();
+      const voices = (window.speechSynthesis && window.speechSynthesis.getVoices) ? window.speechSynthesis.getVoices() : [];
+      if (!voices.length) return null;
+      const lower = lang.toLowerCase();
+      const prefix = lower.split("-")[0];
+      return (
+        voices.find(v => (v.lang || "").toLowerCase() === lower) ||
+        voices.find(v => (v.lang || "").toLowerCase().startsWith(prefix + "-")) ||
+        voices.find(v => (v.lang || "").toLowerCase().split("-")[0] === prefix) ||
+        null
+      );
+    }
+
+    let continualVoiceActive = false;
+    let activeSpeechRec = null;
+    let isAgentSpeaking = false;
+    let silentRetryCount = 0;
+    let listenRestartTimer = null;
+    let lastUserTranscript = "";
+
+    function isContinualModeEnabled() {
+      const el = document.getElementById("continual-mode");
+      return el ? Boolean(el.checked) : true;
+    }
+
+    function updateVoiceButtonUI() {
+      const btn = document.getElementById("voice-loop-btn");
+      if (!btn) return;
+      btn.textContent = continualVoiceActive ? "Stop Voice Conversation" : "Speak Full Audio Input";
+      btn.style.background = continualVoiceActive ? "#b91c1c" : "#0f172a";
+      btn.style.borderColor = continualVoiceActive ? "#b91c1c" : "#0f172a";
+    }
+
+    function stopSpeechRecognition() {
+      if (listenRestartTimer) {
+        clearTimeout(listenRestartTimer);
+        listenRestartTimer = null;
+      }
+      if (activeSpeechRec) {
+        try { activeSpeechRec.onresult = null; activeSpeechRec.onerror = null; activeSpeechRec.onend = null; activeSpeechRec.stop(); } catch (_e) {}
+        activeSpeechRec = null;
+      }
+    }
+
+    function scheduleNextListenTurn(delayMs = 350) {
+      if (listenRestartTimer) {
+        clearTimeout(listenRestartTimer);
+        listenRestartTimer = null;
+      }
+      if (!continualVoiceActive || !isContinualModeEnabled() || isAgentSpeaking) return;
+      listenRestartTimer = setTimeout(() => {
+        listenRestartTimer = null;
+        if (continualVoiceActive && isContinualModeEnabled() && !isAgentSpeaking) {
+          startListeningTurn();
+        }
+      }, delayMs);
+    }
+
+    function speakWithBrowserSynthesis(audioText, locale) {
+      if (!("speechSynthesis" in window)) {
+        isAgentSpeaking = false;
+        document.getElementById("audio-status").textContent = "Audio Output: Click Replay Audio to play | Conversation Language: " + (activeSessionLang || "Auto (en-IN)");
+        scheduleNextListenTurn(400);
+        return;
+      }
+      try {
+        window.speechSynthesis.cancel();
+        if (window.speechSynthesis.paused) {
+          window.speechSynthesis.resume();
+        }
+        setTimeout(() => {
+          try {
+            const utter = new SpeechSynthesisUtterance(audioText);
+            const voice = pickVoice(locale);
+            if (voice) {
+              utter.voice = voice;
+              utter.lang = voice.lang;
+            } else {
+              utter.lang = locale;
+            }
+            utter.rate = 0.98;
+            utter.onstart = () => {
+              isAgentSpeaking = true;
+              document.getElementById("audio-status").textContent = "Audio Output: Speaking (" + locale + ") | Conversation Language: " + (activeSessionLang || "Auto (en-IN)");
+            };
+            utter.onend = () => {
+              isAgentSpeaking = false;
+              document.getElementById("audio-status").textContent = "Audio Output: Finished (" + locale + ") | Conversation Language: " + (activeSessionLang || "Auto (en-IN)");
+              scheduleNextListenTurn(350);
+            };
+            utter.onerror = (ev) => {
+              isAgentSpeaking = false;
+              document.getElementById("audio-status").textContent = "Audio Output: Error (" + ev.error + ") | Conversation Language: " + (activeSessionLang || "Auto (en-IN)");
+              scheduleNextListenTurn(500);
+            };
+            window.speechSynthesis.speak(utter);
+          } catch (err2) {
+            isAgentSpeaking = false;
+            document.getElementById("audio-status").textContent = "Audio Output: Failed (" + err2.message + ")";
+            scheduleNextListenTurn(500);
+          }
+        }, 60);
+      } catch (err) {
+        isAgentSpeaking = false;
+        document.getElementById("audio-status").textContent = "Audio Output: Failed (" + err.message + ")";
+        scheduleNextListenTurn(500);
+      }
+    }
+
+    async function speakText(text, locale = "en-IN", recordInLog = true, ttsOverride = null) {
+      if (!text) return;
+      const audioText = (ttsOverride || text || "").toString().trim();
+      if (recordInLog) {
+        appendTranscript("MAASH Agent Audio (" + locale + ")", text, { audioText, locale });
+      }
+      const seq = ++maashSpeakSeq;
+      isAgentSpeaking = true;
+      stopSpeechRecognition();
+      const player = getAudioPlayer();
+      if ("speechSynthesis" in window) {
+        try { window.speechSynthesis.cancel(); } catch (_e) {}
+      }
+      if (player) {
+        try {
+          player.pause();
+        } catch (_e) {}
+      }
+
+      if (player && audioText) {
+        try {
+          document.getElementById("audio-status").textContent = "Audio Output: Generating speech (" + locale + ")... | Conversation Language: " + (activeSessionLang || "Auto (en-IN)");
+          const resp = await fetch(API_BASE_URL + "/api/tts", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ text: audioText, lang: locale })
+          });
+          if (seq !== maashSpeakSeq) return;
+          if (resp.ok) {
+            const blob = await resp.blob();
+            if (seq !== maashSpeakSeq) return;
+            if (blob.size > 0) {
+              if (maashActiveAudioUrl) {
+                URL.revokeObjectURL(maashActiveAudioUrl);
+                maashActiveAudioUrl = null;
+              }
+              const objUrl = URL.createObjectURL(blob);
+              maashActiveAudioUrl = objUrl;
+              player.src = objUrl;
+              player.muted = false;
+              player.volume = 1.0;
+              player.onplay = () => {
+                isAgentSpeaking = true;
+                document.getElementById("audio-status").textContent = "Audio Output: Speaking (" + locale + ") | Conversation Language: " + (activeSessionLang || "Auto (en-IN)");
+              };
+              player.onended = () => {
+                isAgentSpeaking = false;
+                document.getElementById("audio-status").textContent = "Audio Output: Finished (" + locale + ") | Conversation Language: " + (activeSessionLang || "Auto (en-IN)");
+                scheduleNextListenTurn(350);
+              };
+              player.onerror = () => {
+                speakWithBrowserSynthesis(audioText, locale);
+              };
+              await player.play();
+              maashAudioUnlocked = true;
+              return;
+            }
+          }
+        } catch (_err) {
+          if (seq !== maashSpeakSeq) return;
+        }
+      }
+
+      speakWithBrowserSynthesis(audioText, locale);
+    }
+
+    function startListeningTurn() {
+      const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SpeechRec) {
+        continualVoiceActive = false;
+        updateVoiceButtonUI();
+        document.getElementById("audio-status").textContent = "Audio Input: Browser SpeechRecognition unavailable; type below and click Send Turn.";
+        return;
+      }
+      stopSpeechRecognition();
+      const rec = new SpeechRec();
+      activeSpeechRec = rec;
+      rec.lang = detectBrowserLocale("");
+      rec.interimResults = false;
+      rec.continuous = false;
+      document.getElementById("audio-status").textContent = "Audio Input: Listening (" + rec.lang + ")... speak your turn";
+      rec.onresult = async (ev) => {
+        const spoken = (ev.results[0][0].transcript || "").trim();
+        if (!spoken) {
+          silentRetryCount += 1;
+          return;
+        }
+        silentRetryCount = 0;
+        if (/^(stop listening|stop conversation|end conversation|exit voice|நிறுத்து)$/i.test(spoken)) {
+          continualVoiceActive = false;
+          updateVoiceButtonUI();
+          stopSpeechRecognition();
+          await speakText("Voice conversation stopped.", rec.lang || "en-IN", true);
+          return;
+        }
+        document.getElementById("transcript").value = spoken;
+        await sendTurn();
+      };
+      rec.onerror = (ev) => {
+        if (ev && (ev.error === "not-allowed" || ev.error === "service-not-allowed")) {
+          continualVoiceActive = false;
+          updateVoiceButtonUI();
+          document.getElementById("audio-status").textContent = "Audio Input: Microphone permission denied | Conversation Language: " + (activeSessionLang || "Auto (en-IN)");
+          return;
+        }
+        if (ev && (ev.error === "no-speech" || ev.error === "aborted") && continualVoiceActive && !isAgentSpeaking) {
+          silentRetryCount += 1;
+          if (silentRetryCount <= 6) {
+            scheduleNextListenTurn(400);
+            return;
+          }
+          continualVoiceActive = false;
+          updateVoiceButtonUI();
+        }
+        document.getElementById("audio-status").textContent = "Audio Output: Ready | Conversation Language: " + (activeSessionLang || "Auto (en-IN)");
+      };
+      rec.onend = () => {
+        if (activeSpeechRec === rec) {
+          activeSpeechRec = null;
+        }
+        if (continualVoiceActive && isContinualModeEnabled() && !isAgentSpeaking && silentRetryCount > 0 && silentRetryCount <= 6) {
+          scheduleNextListenTurn(400);
+        } else if (!continualVoiceActive && document.getElementById("audio-status").textContent.startsWith("Audio Input: Listening")) {
+          document.getElementById("audio-status").textContent = "Audio Output: Ready | Conversation Language: " + (activeSessionLang || "Auto (en-IN)");
+        }
+      };
+      try {
+        rec.start();
+      } catch (_err) {
+        continualVoiceActive = false;
+        updateVoiceButtonUI();
+      }
+    }
+
+    function startSpeechInput() {
+      unlockAudioPlayer();
+      if (continualVoiceActive) {
+        continualVoiceActive = false;
+        stopSpeechRecognition();
+        updateVoiceButtonUI();
+        document.getElementById("audio-status").textContent = "Audio Output: Ready | Conversation Language: " + (activeSessionLang || "Auto (en-IN)");
+        return;
+      }
+      const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SpeechRec) {
+        document.getElementById("audio-status").textContent = "Audio Input: Browser SpeechRecognition unavailable; type below and click Send Turn.";
+        return;
+      }
+      silentRetryCount = 0;
+      continualVoiceActive = isContinualModeEnabled();
+      updateVoiceButtonUI();
+      startListeningTurn();
+    }
+
+    async function sendTurn() {
+      unlockAudioPlayer();
+      const inputEl = document.getElementById("transcript");
+      const transcript = (inputEl.value || "").trim();
+      if (!transcript) {
+        document.getElementById("audio-status").textContent = "Audio Input: Empty transcript ignored";
+        return;
+      }
+      lastUserTranscript = transcript;
+      const customer_email = document.getElementById("cust-email").value;
+      const model_override = document.getElementById("model-sel").value || null;
+      const selectedConvLang = document.getElementById("conv-lang").value;
+      activeSessionLang = selectedConvLang === "auto" ? null : selectedConvLang;
+      appendTranscript("User Audio Transcript", transcript);
+      inputEl.value = "";
+      if (!continualVoiceActive) {
+        inputEl.focus();
+      }
+
+      try {
+        const actor_role = document.getElementById("user-role")?.value || "customer";
+        const res = await fetch(API_BASE_URL + "/api/copilot/turn", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({
+            transcript,
+            customer_email,
+            model_override,
+            preferred_language: activeSessionLang,
+            actor_role
+          })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          const errMsg = data.detail || "Backend error";
+          appendTranscript("MAASH Agent", errMsg);
+          await speakText(errMsg, "en-IN", false);
+          return;
+        }
+        const langs = (data.copilot && data.copilot.detected_languages) || [];
+        const firstLangShort = langs.length ? String(langs[0]).toLowerCase().split("-")[0] : "";
+        const responseLocale = (activeSessionLang && LANG_TO_BCP47[activeSessionLang]) || (firstLangShort && LANG_TO_BCP47[firstLangShort]) || detectBrowserLocale(transcript) || "en-IN";
+        const spoken = (data.copilot && data.copilot.spoken_response_local_lang) || "No Information available related to the users response";
+        const ttsReady = (data.copilot && data.copilot.tts_text) || spoken;
+        const isVoiceOnly = Boolean(data.voice_only || (data.copilot && data.copilot.voice_only));
+
+        if (!isVoiceOnly) {
+          appendTranscript("MAASH Agent", spoken);
+        }
+
+        latestOrderId = (data.copilot && data.copilot.extracted_order_id) || null;
+        if (isVoiceOnly) {
+          latestDraft = null;
+          await speakText(spoken, responseLocale, true, ttsReady);
+        } else if (data.ticket_result && data.ticket_result.status_message) {
+          document.getElementById("ticket-box").textContent = JSON.stringify(data.ticket_result, null, 2);
+          await speakText(spoken + " " + data.ticket_result.status_message, responseLocale, true, ttsReady + " " + data.ticket_result.status_message);
+        } else if (data.order_mutation) {
+          latestDraft = null;
+          const mutSummary = formatOrderMutationSummary(data.order_mutation);
+          const ticketBox = document.getElementById("ticket-box");
+          if (ticketBox) ticketBox.textContent = mutSummary;
+          if (mutSummary) appendTranscript("MAASH Order Update", mutSummary);
+          await speakText(spoken, responseLocale, true, ttsReady);
+        } else if (data.escalation_draft) {
+          latestDraft = data.escalation_draft;
+          document.getElementById("ticket-box").textContent = (data.escalation_draft.prompt_to_user || "") + (data.escalation_draft.draft_email ? "\n\n" + data.escalation_draft.draft_email : "");
+          appendInlineEscalationInTranscript(data.escalation_draft, responseLocale);
+          const draftPrompt = (data.escalation_draft.prompt_to_user || "").trim();
+          const audioText = draftPrompt && !spoken.includes(draftPrompt) ? `${spoken} ${draftPrompt}` : spoken;
+          const ttsAudioText = draftPrompt && !ttsReady.includes(draftPrompt) ? `${ttsReady} ${draftPrompt}` : ttsReady;
+          await speakText(audioText, responseLocale, true, ttsAudioText);
+        } else {
+          await speakText(spoken, responseLocale, true, ttsReady);
+        }
+        if (!isVoiceOnly && !data.ticket_result?.status_message && !data.escalation_draft && !data.order_mutation) {
+          latestDraft = null;
+          document.getElementById("ticket-box").textContent = "No matched order escalation draft for this turn.";
+        }
+      } catch (err) {
+        const msg = "Could not reach the MAASH service. Please retry in a moment.";
+        appendTranscript("MAASH Agent", msg);
+        await speakText(msg, "en-IN", false);
+      }
+    }
+
+
+      function formatOrderMutationSummary(mut) {
+        if (!mut || typeof mut !== "object") return "";
+        const ord = mut.order || {};
+        const oid = ord.order_id || mut.order_id || "Order";
+        if (mut.action === "update_quantity") {
+          return `[Order Updated: ${oid}] Quantity -> ${ord.quantity ?? mut.quantity} | Status: ${ord.status ?? "N/A"} | Email: ${ord.customer_email ?? "N/A"}`;
+        }
+        if (mut.action === "update_email") {
+          return `[Order Updated: ${oid}] Contact Email -> ${ord.customer_email ?? mut.email} | Quantity: ${ord.quantity ?? "N/A"} | Status: ${ord.status ?? "N/A"}`;
+        }
+        if (mut.action === "mark_received") {
+          const closedList = Array.isArray(mut.closed_tickets) && mut.closed_tickets.length
+            ? ` | Auto-closed tickets: ${mut.closed_tickets.join(", ")}`
+            : "";
+          return `[Order Received: ${oid}] Status -> ${ord.status ?? "received"} | Updated ETA/Received Timestamp: ${ord.revised_eta ?? "N/A"}${closedList}`;
+        }
+        if (mut.action === "mark_delivered") {
+          return `[Order Delivered: ${oid}] Status -> ${ord.status ?? "delivered"} | Delivered Timestamp: ${ord.revised_eta ?? "N/A"}`;
+        }
+        if (mut.action === "update_eta") {
+          const prev = mut.previous_eta ? `Previous ETA: ${mut.previous_eta} -> ` : "";
+          const mode = mut.auto_updated ? "Auto-Updated ETA" : "ETA Updated";
+          return `[Order ${mode}: ${oid}] ${prev}Revised ETA -> ${ord.revised_eta ?? mut.updated_eta ?? "N/A"} | Status: ${ord.status ?? "N/A"}`;
+        }
+        return `[Order Updated: ${oid}] Status: ${ord.status ?? "N/A"} | Qty: ${ord.quantity ?? "N/A"} | Email: ${ord.customer_email ?? "N/A"} | ETA: ${ord.revised_eta ?? "N/A"}`;
+      }
+
+    async function approveDraftTicket() {
+      unlockAudioPlayer();
+      const customer_email = document.getElementById("cust-email").value;
+      const summary = latestDraft ? latestDraft.draft_email : (lastUserTranscript || document.getElementById("transcript").value);
+      const res = await fetch(API_BASE_URL + "/api/tickets/approve", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({
+          approved_by_user: customer_email,
+          customer_email,
+          intent: "negative_feedback_escalation",
+          summary,
+          order_id: latestOrderId
+        })
+      });
+      const out = await res.json();
+      document.getElementById("ticket-box").textContent = JSON.stringify(out, null, 2);
+      if (out.status_message) speakText(out.status_message, "en-IN", true);
+    }
+
+    fetch(API_BASE_URL + "/api/policies/html")
+      .then(r => r.text())
+      .then(html => { document.getElementById("policies-box").innerHTML = html; });
+  </script>
+
+<script>
+window.approveInlineTicket = async function(btnEl, payload) {
+  const statusEl = btnEl ? btnEl.parentElement.querySelector(".inline-ticket-status") : null;
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.dataset.origText = btnEl.textContent;
+    btnEl.textContent = "Creating Ticket...";
+  }
+  if (statusEl) {
+    statusEl.textContent = "";
+  }
+  try {
+    const resp = await fetch(API_BASE_URL + "/api/tickets/approve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        approved_by_user: payload.approved_by_user || payload.customer_email || "user@maash.local",
+        customer_email: payload.customer_email || "aarav.sharma@example.com",
+        intent: payload.intent || "negative_feedback_escalation",
+        summary: payload.summary || "Escalated via live chat transcript approval",
+        order_id: payload.order_id || null
+      })
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      throw new Error(data.detail || data.message || ("HTTP " + resp.status));
+    }
+    const tid = data.ticket_id || data.id || (data.ticket && data.ticket.ticket_id) || "TICKET-CREATED";
+    if (btnEl) {
+      btnEl.textContent = "Approved (" + tid + ")";
+    }
+    if (statusEl) {
+      statusEl.textContent = "Support Ticket Created: " + tid;
+    }
+    return data;
+  } catch (err) {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = btnEl.dataset.origText || "Approve & Create Ticket";
+    }
+    if (statusEl) {
+      statusEl.textContent = "Approval failed: " + err.message;
+    }
+    return null;
+  }
+};
+
+
+window.openTicketWindow = async function(ticketId, approvalOut, requestPayload) {
+  let tObj = (approvalOut && typeof approvalOut.ticket === "object" && approvalOut.ticket) ? approvalOut.ticket : {};
+  try {
+    const res = await fetch(API_BASE_URL + "/api/tickets");
+    if (res.ok) {
+      const d = await res.json();
+      const rows = Array.isArray(d) ? d : (Array.isArray(d.tickets) ? d.tickets : []);
+      const found = rows.find((x) => x && (x.ticket_id === ticketId || x.id === ticketId));
+      if (found) tObj = { ...tObj, ...found };
+    }
+  } catch (_) {}
+  const m = {
+    ticket_id: tObj.ticket_id || ticketId,
+    order_id: tObj.order_id || approvalOut?.order_id || requestPayload?.order_id || "N/A",
+    customer_email: tObj.customer_email || requestPayload?.customer_email || "N/A",
+    approved_by_user: tObj.approved_by_user || requestPayload?.approved_by_user || "N/A",
+    status: tObj.status || approvalOut?.status || "OPEN",
+    intent: tObj.intent || requestPayload?.intent || "negative_feedback_escalation",
+    created_at: tObj.created_at || approvalOut?.created_at || new Date().toISOString(),
+    summary: tObj.summary || requestPayload?.summary || ""
+  };
+  const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
+  }[char]));
+  const popup = window.open("", "_blank", "width=680,height=620,resizable=yes,scrollbars=yes");
+  if (!popup) {
+    alert("Ticket " + m.ticket_id + "\nStatus: " + m.status + "\nOrder: " + m.order_id + "\n" + m.summary);
+    return;
+  }
+  const rowsHtml = [
+    ["Ticket ID", m.ticket_id], ["Status", m.status], ["Order ID", m.order_id],
+    ["Customer Email", m.customer_email], ["Approved By", m.approved_by_user],
+    ["Intent", m.intent], ["Created At", m.created_at]
+  ].map(([label, value]) => "<tr><th>" + esc(label) + "</th><td>" + esc(value) + "</td></tr>").join("");
+  const doc = `<!doctype html><html><head><meta charset="utf-8"><title>MAASH Support Ticket</title>
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <style>body{font-family:system-ui,sans-serif;margin:24px;background:#f8fafc;color:#0f172a}.card{background:#fff;border:1px solid #cbd5e1;border-radius:10px;padding:20px;max-width:620px}h1{font-size:1.25rem}table{width:100%;border-collapse:collapse;margin-bottom:16px}th,td{text-align:left;padding:7px 8px;border-bottom:1px solid #e2e8f0}th{color:#475569;width:150px}pre{background:#f1f5f9;padding:12px;border-radius:6px;white-space:pre-wrap;word-break:break-word}</style>
+    </head><body><main class="card"><h1>Support Ticket Details</h1><table>${rowsHtml}</table><h2>Summary</h2><pre>${esc(m.summary)}</pre></main></body></html>`;
+  popup.document.open();
+  popup.document.write(doc);
+  popup.document.close();
+};
+</script>
+
+
+</body>
+<script>
+window.__maashApprovalInFlight = window.__maashApprovalInFlight || new Set();
+window.__maashApprovedByKey = window.__maashApprovedByKey || new Map();
+window.setDraftApprovalControlsDisabled = function(scopeEl, disabled, labelOverride) {
+  const root = scopeEl || document;
+  const btns = root.querySelectorAll("button");
+  btns.forEach((b) => {
+    const txt = (b.textContent || "").toLowerCase();
+    const oc = (b.getAttribute("onclick") || "").toLowerCase();
+    const isApproveBtn = b.dataset.approvalBtn === "1" || oc.includes("approve") || txt.includes("approve");
+    if (!isApproveBtn) return;
+    b.disabled = Boolean(disabled);
+    if (labelOverride && b.dataset.keepViewTicket !== "1") {
+      b.textContent = labelOverride;
+    }
+  });
+};
+
+function appendInlineEscalationInTranscript(draft, responseLocale) {
+  const box = document.getElementById("transcript-log");
+  if (!box || !draft) return;
+
+  const entry = document.createElement("div");
+  entry.className = "inline-escalation-entry";
+  entry.style.cssText = "margin:8px 0;padding:10px 12px;border:1px solid #d97706;border-radius:8px;background:#fffbeb;";
+
+  const title = document.createElement("div");
+  title.style.cssText = "font-weight:600;margin-bottom:6px;color:#92400e;";
+  const isTamil = (responseLocale || "").toLowerCase().startsWith("ta");
+  title.textContent = isTamil ? "ஆதரவு டிக்கெட் வரைவு செயல் (ஒப்புதல் தேவை)" : "Support Ticket Draft Action (Approval Required)";
+
+  const body = document.createElement("div");
+  body.style.cssText = "white-space:pre-wrap;font-size:0.92em;margin-bottom:8px;";
+  const fallbackPrompt = isTamil
+    ? "ஆதரவு டிக்கெட் வரைவு தயாராக உள்ளது. உருவாக்க ஒப்புதல் அளிக்கவும்."
+    : "Support ticket draft is ready. Approve to create and CC user, or cancel.";
+  body.textContent = (draft.prompt_to_user || fallbackPrompt) + (draft.draft_email ? "\n\n" + draft.draft_email : "");
+
+  const actionsRow = document.createElement("div");
+  actionsRow.style.cssText = "display:flex;gap:8px;align-items:center;flex-wrap:wrap;";
+
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.textContent = isTamil ? "ஒப்புதல் & டிக்கெட் உருவாக்கு" : "Approve & CC User";
+  btn.style.cssText = "padding:6px 14px;border-radius:6px;border:none;background:#16a34a;color:#fff;cursor:pointer;font-weight:600;";
+
+  const cancelBtn = document.createElement("button");
+  cancelBtn.type = "button";
+  cancelBtn.textContent = isTamil ? "ரத்து செய்" : "Cancel";
+  cancelBtn.style.cssText = "padding:6px 14px;border-radius:6px;border:1px solid #dc2626;background:#fff;color:#dc2626;cursor:pointer;font-weight:600;";
+
+  const statusLine = document.createElement("div");
+  statusLine.className = "inline-ticket-status";
+  statusLine.style.cssText = "margin-top:8px;font-weight:600;color:#065f46;";
+
+  btn.addEventListener("click", async () => {
+    unlockAudioPlayer();
+    btn.disabled = true;
+    cancelBtn.disabled = true;
+    const origLabel = btn.textContent;
+    btn.textContent = isTamil ? "டிக்கெட் உருவாக்கப்படுகிறது..." : "Creating Ticket...";
+    statusLine.textContent = "";
+
+    const emailInput = document.getElementById("cust-email") || document.getElementById("customer-email") || document.getElementById("customer_email");
+    const custEmail = (typeof customer_email !== "undefined" && customer_email)
+      ? customer_email
+      : ((emailInput && emailInput.value) ? emailInput.value.trim() : "user@maash.local");
+
+    const payload = {
+      approved_by_user: custEmail,
+      customer_email: draft.customer_email || custEmail,
+      intent: draft.intent || "negative_feedback_escalation",
+      summary: draft.draft_email || draft.summary || draft.prompt_to_user || "Escalated from live chat",
+      order_id: draft.order_id || null
+    };
+
+    try {
+      const resp = await fetch(API_BASE_URL + "/api/tickets/approve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const out = await resp.json();
+      if (!resp.ok) {
+        throw new Error(out.detail || out.message || ("HTTP " + resp.status));
+      }
+      const tid = out.ticket_id || out.id || (out.ticket && out.ticket.ticket_id) || "CREATED";
+      const msg = out.status_message || ("Support ticket created: " + tid);
+      btn.disabled = false;
+      btn.textContent = "View Ticket";
+      btn.style.background = "#0f172a";
+      btn.onclick = (ev) => { ev.preventDefault(); openTicketWindow(tid, out, payload); };
+      cancelBtn.style.display = "none";
+      statusLine.style.color = "#065f46";
+      statusLine.textContent = msg;
+
+      const tBox = document.getElementById("ticket-box");
+      if (tBox) {
+        tBox.textContent = JSON.stringify(out, null, 2);
+      }
+      if (typeof speakText === "function") {
+        speakText(msg, responseLocale || "en-IN", true);
+      }
+    } catch (err) {
+      btn.disabled = false;
+      cancelBtn.disabled = false;
+      btn.textContent = origLabel;
+      statusLine.style.color = "#b91c1c";
+      statusLine.textContent = (isTamil ? "ஒப்புதல் தோல்வி: " : "Approval failed: ") + err.message;
+    }
+  });
+
+  cancelBtn.addEventListener("click", async () => {
+    btn.disabled = true;
+    cancelBtn.disabled = true;
+    try {
+      await fetch(API_BASE_URL + "/api/tickets/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "cancel" })
+      });
+    } catch (_err) {}
+    latestDraft = null;
+    statusLine.style.color = "#475569";
+    statusLine.textContent = isTamil ? "டிக்கெட் வரைவு ரத்து செய்யப்பட்டது." : "Ticket draft cancelled.";
+    const tBox = document.getElementById("ticket-box");
+    if (tBox) {
+      tBox.textContent = "Ticket draft cancelled.";
+    }
+  });
+
+  actionsRow.appendChild(btn);
+  actionsRow.appendChild(cancelBtn);
+  entry.appendChild(title);
+  entry.appendChild(body);
+  entry.appendChild(actionsRow);
+  entry.appendChild(statusLine);
+  box.appendChild(entry);
+  box.scrollTop = box.scrollHeight;
+}
+
+</script>
+
+<script id="maash-escalation-script">
+(function () {
+  function escapeHtml(value) {
+    return String(value || "").replace(/[&<>"']/g, (char) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"
+    }[char]));
+  }
+
+  function renderEscalationApproval(turnPayload, container) {
+    if (!turnPayload || typeof turnPayload !== "object") return;
+    const cop = turnPayload.copilot || turnPayload;
+    const negDetected = Boolean(cop.negative_feedback_detected);
+    const audioPrompt = cop.agent_audio_prompt || turnPayload.agent_audio_prompt || "";
+    const localReply = cop.spoken_response_local_lang || turnPayload.spoken_response_local_lang || "";
+    if (!negDetected && !audioPrompt.includes("I detected negative feedback")) return;
+    const host = container || document.getElementById("transcript-log");
+    if (!host) return;
+    let box = document.getElementById("maash-escalation-approval-box");
+    if (!box) {
+      box = document.createElement("div");
+      box.id = "maash-escalation-approval-box";
+      box.className = "maash-escalation-box";
+      host.appendChild(box);
+    }
+    const orderId = cop.extracted_order_id || cop.order_id || "";
+    const email = turnPayload.customer_email || cop.customer_email || "aarav.sharma@example.com";
+    const lang = cop.preferred_language || (Array.isArray(cop.detected_languages) && cop.detected_languages[0]) || "en-IN";
+    box.innerHTML = `
+      <div class="maash-escalation-header">Inline Escalation Approval Required${orderId ? " (" + escapeHtml(orderId) + ")" : ""}</div>
+      ${localReply ? `<div class="maash-escalation-audio"><strong>Conversation Reply:</strong> ${escapeHtml(localReply)}</div>` : ""}
+      <div class="maash-escalation-audio"><strong>MAASH Agent Audio (${escapeHtml(lang)}):</strong> ${escapeHtml(localReply || audioPrompt)}</div>
+      <div class="maash-escalation-actions">
+        <button type="button" class="maash-approve-btn" id="maash-approve-escalation-btn">Approve &amp; Create Support Ticket</button>
+        <span class="maash-approval-status" id="maash-escalation-status-msg"></span>
+      </div>
+    `;
+    const btn = document.getElementById("maash-approve-escalation-btn");
+    const statusEl = document.getElementById("maash-escalation-status-msg");
+    if (btn) {
+      btn.onclick = async () => {
+        btn.disabled = true;
+        if (statusEl) statusEl.textContent = "Submitting approval...";
+        const bodyPayload = {
+          approved_by_user: "MAASH demo user",
+          customer_email: email,
+          intent: "negative_feedback_escalation",
+          summary: localReply || audioPrompt || "Escalation approved by the customer.",
+          order_id: orderId || null,
+        };
+        try {
+          const resp = await fetch(API_BASE_URL + "/api/tickets/approve", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(bodyPayload),
+          });
+          const data = await resp.json().catch(() => ({}));
+          const tkt = data.ticket_id || (data.ticket && data.ticket.ticket_id) || (data.copilot && data.copilot.ticket_id) || "Confirmed";
+          if (statusEl) statusEl.textContent = `Escalation approved (${tkt}).`;
+        } catch (err) {
+          btn.disabled = false;
+          if (statusEl) statusEl.textContent = "Approval request failed; check backend connection.";
+        }
+      };
+    }
+  }
+  window.renderMaashEscalationApproval = renderEscalationApproval;
+})();
+</script>
+
+</body>
+</html>
